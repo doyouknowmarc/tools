@@ -18,7 +18,7 @@ Most tools run entirely in the browser. The main optional integration is a local
 
 - Text Counter
 - Text Converter
-- Text to Speech – type English text and hear it instantly; Chotu TTS v0.3 (~1 MB) runs in the browser via ONNX Runtime Web and eSpeak NG, streams audio, offers 8 voices and WAV download. Text never leaves the device
+- Text to Speech – generate English speech in the browser with Chotu TTS v0.3 (~1 MB) via ONNX Runtime Web and eSpeak NG; word count, `---` splits text into clips, 8 voices, pitch-preserving speed, one-at-a-time playback with waveform seeking, and WAV, combined WAV or ZIP download. Text never leaves the device
 - Base64 Encoder & Decoder
 - Regex Tester & Explainer
 - Content Tone Adjuster
@@ -58,7 +58,7 @@ Most tools run entirely in the browser. The main optional integration is a local
 - browser canvas and pixel-processing utilities for contour-based segmentation
 - `tesseract.js`, `pdfjs-dist`, and `pdf-lib` for OCR and PDF handling
 - `leaflet` for map-based location visualisation
-- `onnxruntime-web` and `phonemizer` (eSpeak NG) for in-browser text to speech with [Chotu TTS](https://huggingface.co/KingNish/Chotu-TTS-v0.3)
+- `onnxruntime-web` and `phonemizer` (eSpeak NG) for in-browser text to speech with [Chotu TTS](https://huggingface.co/KingNish/Chotu-TTS-v0.3), `jszip` for the clip download
 
 `@imgly/background-removal` currently resolves `onnxruntime-web@1.21.0` as its
 exact peer dependency.

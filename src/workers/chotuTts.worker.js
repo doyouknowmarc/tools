@@ -5,10 +5,12 @@ import * as ort from 'onnxruntime-web-chotu/wasm';
 import { phonemize } from 'phonemizer';
 import {
   CHOTU_MODEL,
+  concatFloat32,
   createSilence,
   phonemesToIds,
   splitIntoSentences,
   textToPhonemes,
+  timeStretch,
 } from '../utils/chotuTts';
 
 const ORT_VERSION = '1.30.0';
@@ -267,7 +269,12 @@ async function synthesizeSentence(ids, voiceVector, id, onChunk) {
   return true;
 }
 
-async function generate({ text, voice }) {
+
+/**
+ * Generates one audio clip per segment. Clips are posted one by one as they finish,
+ * already at the requested speed, so playback and download always match.
+ */
+async function generate({ segments, voice, speed = 1 }) {
   const id = ++generationId;
   const startedAt = performance.now();
 
@@ -276,48 +283,55 @@ async function generate({ text, voice }) {
     const [voiceVector, vocabulary] = await Promise.all([loadVoice(voice), loadVocab()]);
     if (id !== generationId) return;
 
-    const sentences = splitIntoSentences(text);
-    if (sentences.length === 0) {
-      throw new Error('Please enter some text.');
-    }
+    post({ status: 'generating', id, total: segments.length });
+    let totalSamples = 0;
 
-    post({ status: 'generating', id, total: sentences.length });
+    for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += 1) {
+      const segment = segments[segmentIndex];
+      const clipStartedAt = performance.now();
+      post({ status: 'clip-start', id, clipId: segment.id });
 
-    let samples = 0;
-    let firstAudioMs = null;
+      const sentences = splitIntoSentences(segment.text);
+      const parts = [];
 
-    for (let index = 0; index < sentences.length; index += 1) {
-      const phonemes = await textToPhonemes(sentences[index], phonemize);
-      const ids = phonemesToIds(phonemes, vocabulary);
-      if (id !== generationId) return;
-      if (ids.length <= 2) continue;
+      for (let index = 0; index < sentences.length; index += 1) {
+        const phonemes = await textToPhonemes(sentences[index], phonemize);
+        const ids = phonemesToIds(phonemes, vocabulary);
+        if (id !== generationId) return;
+        if (ids.length <= 2) continue;
 
-      const finished = await synthesizeSentence(ids, voiceVector, id, (audio) => {
-        if (firstAudioMs === null) firstAudioMs = performance.now() - startedAt;
-        samples += audio.length;
-        post({ status: 'chunk', id, audio, sentence: index }, [audio.buffer]);
-      });
-      if (!finished) return;
-
-      if (index < sentences.length - 1) {
-        const gap = createSilence(SENTENCE_GAP_SECONDS);
-        samples += gap.length;
-        post({ status: 'chunk', id, audio: gap, sentence: index }, [gap.buffer]);
+        if (parts.length > 0) parts.push(createSilence(SENTENCE_GAP_SECONDS));
+        const finished = await synthesizeSentence(ids, voiceVector, id, (audio) => parts.push(audio));
+        if (!finished) return;
       }
-      post({ status: 'progress', id, done: index + 1, total: sentences.length });
+
+      if (parts.length === 0) {
+        post({ status: 'clip-error', id, clipId: segment.id, error: 'No speakable English text in this clip.' });
+        continue;
+      }
+
+      const audio = timeStretch(concatFloat32(parts), speed, CHOTU_MODEL.sampleRate);
+      totalSamples += audio.length;
+      post(
+        {
+          status: 'clip',
+          id,
+          clipId: segment.id,
+          audio,
+          voice,
+          speed,
+          elapsedMs: performance.now() - clipStartedAt,
+        },
+        [audio.buffer]
+      );
     }
 
-    if (samples === 0) {
-      throw new Error('No speakable English text found.');
-    }
-
-    const elapsedMs = performance.now() - startedAt;
+    if (id !== generationId) return;
     post({
       status: 'complete',
       id,
-      durationSec: samples / CHOTU_MODEL.sampleRate,
-      elapsedMs,
-      firstAudioMs: firstAudioMs ?? elapsedMs,
+      durationSec: totalSamples / CHOTU_MODEL.sampleRate,
+      elapsedMs: performance.now() - startedAt,
     });
   } catch (error) {
     if (id !== generationId) return;

@@ -340,3 +340,159 @@ export function encodeWav(samples, sampleRate = CHOTU_MODEL.sampleRate) {
 export function createSilence(seconds, sampleRate = CHOTU_MODEL.sampleRate) {
   return new Float32Array(Math.round(seconds * sampleRate));
 }
+
+/** Joins clips with a pause between them. */
+export function joinWithPauses(clips, pauseSeconds, sampleRate = CHOTU_MODEL.sampleRate) {
+  const parts = [];
+  clips.forEach((clip, index) => {
+    if (index > 0 && pauseSeconds > 0) parts.push(createSilence(pauseSeconds, sampleRate));
+    parts.push(clip);
+  });
+  return concatFloat32(parts);
+}
+
+// ---------------------------------------------------------------------------
+// Clips: splitting on ---, word counts, speed, waveforms
+// ---------------------------------------------------------------------------
+
+const BREAK_LINE = /^[ \t]*-{3,}[ \t]*$/m;
+const BREAK_LINE_GLOBAL = /^[ \t]*-{3,}[ \t]*$/gm;
+
+export const MIN_SPEED = 0.5;
+export const MAX_SPEED = 2;
+
+/** Splits text into clips at lines that contain only --- (three or more dashes). */
+export function parseSegments(text) {
+  return text
+    .split(new RegExp(BREAK_LINE.source, 'm'))
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+}
+
+export function countBreaks(text) {
+  return (text.match(BREAK_LINE_GLOBAL) || []).length;
+}
+
+export function countWords(text) {
+  return text
+    .replace(BREAK_LINE_GLOBAL, ' ')
+    .split(/\s+/)
+    .filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
+}
+
+export function clampSpeed(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return 1;
+  return Math.min(MAX_SPEED, Math.max(MIN_SPEED, Math.round(number * 100) / 100));
+}
+
+/**
+ * Changes speed without changing pitch (WSOLA: overlap-add of short windows,
+ * each shifted a little to line up with the previous one).
+ * speed > 1 is faster and shorter, speed < 1 slower and longer.
+ */
+export function timeStretch(input, speed, sampleRate = CHOTU_MODEL.sampleRate) {
+  const rate = clampSpeed(speed);
+  if (Math.abs(rate - 1) < 0.005 || input.length === 0) {
+    return Float32Array.from(input);
+  }
+
+  const frame = 2 * Math.round(0.02 * sampleRate); // 40 ms, even
+  const hop = frame / 2;
+  const tolerance = Math.round(0.01 * sampleRate);
+  const targetLength = Math.round(input.length / rate);
+
+  if (input.length < frame + 2 * tolerance) {
+    // Too short to stretch nicely: plain resampling keeps the duration right.
+    const output = new Float32Array(targetLength);
+    for (let index = 0; index < targetLength; index += 1) {
+      output[index] = input[Math.min(input.length - 1, Math.floor(index * rate))];
+    }
+    return output;
+  }
+
+  const window = new Float32Array(frame);
+  for (let index = 0; index < frame; index += 1) {
+    window[index] = 0.5 - 0.5 * Math.cos((2 * Math.PI * index) / frame);
+  }
+
+  const output = new Float32Array(targetLength + frame);
+  const weight = new Float32Array(targetLength + frame);
+  let previous = -1;
+  let outPosition = 0;
+
+  for (let step = 0; outPosition < targetLength; step += 1) {
+    const nominal = Math.round(step * hop * rate);
+    if (nominal + frame > input.length) break;
+    let position = nominal;
+
+    if (previous >= 0) {
+      // Find the shift whose start best continues the previous window.
+      const natural = previous + hop;
+      let bestScore = -Infinity;
+      for (let shift = -tolerance; shift <= tolerance; shift += 1) {
+        const candidate = nominal + shift;
+        if (candidate < 0 || candidate + frame > input.length) continue;
+        let score = 0;
+        for (let index = 0; index < hop && natural + index < input.length; index += 2) {
+          score += input[natural + index] * input[candidate + index];
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          position = candidate;
+        }
+      }
+    }
+
+    for (let index = 0; index < frame; index += 1) {
+      output[outPosition + index] += input[position + index] * window[index];
+      weight[outPosition + index] += window[index];
+    }
+
+    previous = position;
+    outPosition += hop;
+  }
+
+  const result = new Float32Array(targetLength);
+  for (let index = 0; index < targetLength; index += 1) {
+    const sample = weight[index] > 1e-3 ? output[index] / weight[index] : 0;
+    result[index] = sample < -1 ? -1 : sample > 1 ? 1 : sample;
+  }
+  return result;
+}
+
+/** Normalised peak values (0–1) for drawing a waveform. */
+export function extractWaveform(samples, bars = 64) {
+  const peaks = new Array(bars).fill(0);
+  if (samples.length === 0) return peaks;
+
+  const block = samples.length / bars;
+  for (let bar = 0; bar < bars; bar += 1) {
+    const start = Math.floor(bar * block);
+    const end = Math.max(start + 1, Math.floor((bar + 1) * block));
+    let sum = 0;
+    for (let index = start; index < end && index < samples.length; index += 1) {
+      sum += Math.abs(samples[index]);
+    }
+    peaks[bar] = sum / (end - start);
+  }
+
+  const max = Math.max(...peaks, 1e-4);
+  return peaks.map((value) => value / max);
+}
+
+export function formatTime(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const whole = Math.floor(seconds);
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
+}
+
+export function formatSpeed(speed) {
+  return `${Number(speed).toFixed(2).replace(/\.?0+$/, '')}×`;
+}
+
+export function clipFilename(index, voiceId, speed) {
+  const voice = CHOTU_VOICES.find((option) => option.id === voiceId)?.label.toLowerCase() || voiceId;
+  const speedLabel = String(Number(speed).toFixed(2)).replace(/\.?0+$/, '').replace('.', '_');
+  return `${String(index).padStart(2, '0')}-${voice}-${speedLabel}x.wav`;
+}

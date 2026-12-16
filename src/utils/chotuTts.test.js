@@ -1,6 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   CHOTU_VOICES,
+  clampSpeed,
+  clipFilename,
+  countBreaks,
+  countWords,
+  extractWaveform,
+  formatSpeed,
+  formatTime,
+  joinWithPauses,
+  parseSegments,
+  timeStretch,
   DEFAULT_VOICE_ID,
   cleanEspeakIpa,
   concatFloat32,
@@ -114,5 +124,88 @@ describe('voices', () => {
   it('offers the eight v0.3 voices with a valid default', () => {
     expect(CHOTU_VOICES).toHaveLength(8);
     expect(CHOTU_VOICES.some((voice) => voice.id === DEFAULT_VOICE_ID)).toBe(true);
+  });
+});
+
+describe('clips', () => {
+  const text = 'First part, here.\n---\nSecond part.\n  ----  \nThird — with an em dash.';
+
+  it('splits on lines that contain only dashes', () => {
+    expect(parseSegments(text)).toEqual(['First part, here.', 'Second part.', 'Third — with an em dash.']);
+    expect(parseSegments('No break --- inside a line.')).toEqual(['No break --- inside a line.']);
+    expect(parseSegments('\n---\n\n---\n')).toEqual([]);
+  });
+
+  it('counts breaks and words without the dashes', () => {
+    expect(countBreaks(text)).toBe(2);
+    expect(countWords(text)).toBe(10);
+    expect(countWords('   ')).toBe(0);
+  });
+
+  it('joins clips with a pause', () => {
+    const joined = joinWithPauses([new Float32Array([1]), new Float32Array([2])], 1, 4);
+    expect(Array.from(joined)).toEqual([1, 0, 0, 0, 0, 2]);
+  });
+
+  it('names files by index, voice and speed', () => {
+    expect(clipFilename(1, 'af_heart', 1)).toBe('01-heart-1x.wav');
+    expect(clipFilename(12, 'bm_lewis', 1.25)).toBe('12-lewis-1_25x.wav');
+  });
+
+  it('formats time and speed', () => {
+    expect(formatTime(0)).toBe('0:00');
+    expect(formatTime(65.9)).toBe('1:05');
+    expect(formatTime(Number.NaN)).toBe('0:00');
+    expect(formatSpeed(1)).toBe('1×');
+    expect(formatSpeed(1.25)).toBe('1.25×');
+    expect(formatSpeed(1.5)).toBe('1.5×');
+  });
+
+  it('clamps speed to the supported range', () => {
+    expect(clampSpeed(5)).toBe(2);
+    expect(clampSpeed(0.1)).toBe(0.5);
+    expect(clampSpeed('abc')).toBe(1);
+    expect(clampSpeed('1.234')).toBe(1.23);
+  });
+
+  it('normalises waveform peaks', () => {
+    const peaks = extractWaveform(new Float32Array([0, 0, 0.5, 0.5]), 2);
+    expect(peaks).toEqual([0, 1]);
+    expect(extractWaveform(new Float32Array(0), 3)).toEqual([0, 0, 0]);
+  });
+});
+
+describe('timeStretch', () => {
+  const sampleRate = 24000;
+  const sine = (seconds, frequency) =>
+    Float32Array.from({ length: seconds * sampleRate }, (_, index) =>
+      0.5 * Math.sin((2 * Math.PI * frequency * index) / sampleRate)
+    );
+  const zeroCrossingsPerSecond = (samples) => {
+    let crossings = 0;
+    for (let index = 1; index < samples.length; index += 1) {
+      if ((samples[index - 1] < 0) !== (samples[index] < 0)) crossings += 1;
+    }
+    return crossings / (samples.length / sampleRate);
+  };
+
+  it('returns a copy at 1×', () => {
+    const input = sine(1, 200);
+    const output = timeStretch(input, 1, sampleRate);
+    expect(output).not.toBe(input);
+    expect(output.length).toBe(input.length);
+  });
+
+  it.each([0.75, 1.25, 1.5])('changes duration but keeps pitch at %s×', (speed) => {
+    const input = sine(2, 220);
+    const output = timeStretch(input, speed, sampleRate);
+    expect(output.length).toBe(Math.round(input.length / speed));
+    const ratio = zeroCrossingsPerSecond(output) / zeroCrossingsPerSecond(input);
+    expect(ratio).toBeGreaterThan(0.95);
+    expect(ratio).toBeLessThan(1.05);
+  });
+
+  it('handles very short input', () => {
+    expect(timeStretch(new Float32Array(100), 2, sampleRate).length).toBe(50);
   });
 });
