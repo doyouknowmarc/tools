@@ -1,7 +1,7 @@
 // Runs Chotu TTS v0.3 entirely in this browser tab: eSpeak NG (WASM) for phonemes,
 // ONNX Runtime Web (WASM SIMD) for the ~1 MB neural model. Text never leaves the device;
 // only the model, its vocabulary and the voice files are downloaded once and then cached.
-import * as ort from 'onnxruntime-web/wasm';
+import * as ort from 'onnxruntime-web-chotu/wasm';
 import { phonemize } from 'phonemizer';
 import {
   CHOTU_MODEL,
