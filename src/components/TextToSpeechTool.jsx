@@ -3,6 +3,7 @@ import {
   ChevronDown,
   Download,
   FileArchive,
+  HardDriveDownload,
   Info,
   Loader2,
   Pause,
@@ -220,11 +221,74 @@ function ClipRow({ clip, player, onToggle, onSeek, onRegenerate, onRemove, busy 
   );
 }
 
+const primaryClass =
+  'relative inline-flex h-10 items-center justify-center gap-2 overflow-hidden rounded-lg bg-gray-900 px-6 text-sm font-medium text-white shadow-sm hover:bg-gray-800 disabled:cursor-not-allowed';
+
+// One button that walks through the whole flow: Download model → Downloading… → Generate.
+function PrimaryButton({ modelState, workerSupported, isGenerating, canGenerate, onDownload, onGenerate }) {
+  const { phase, progress } = modelState;
+
+  if (!workerSupported) {
+    return (
+      <button type="button" disabled className={`${primaryClass} opacity-40`}>
+        Not supported in this browser
+      </button>
+    );
+  }
+
+  if (phase === 'checking' || phase === 'loading') {
+    const percent = typeof progress === 'number' ? Math.min(100, Math.max(0, progress)) : null;
+    const label =
+      phase === 'checking'
+        ? 'Checking…'
+        : percent !== null && percent > 0 && percent < 90
+          ? `Downloading… ${percent}%`
+          : 'Preparing model…';
+    return (
+      <button type="button" disabled aria-busy="true" className={`${primaryClass} hover:bg-gray-900`}>
+        {phase === 'loading' && (
+          <span
+            className="absolute inset-y-0 left-0 bg-white/15 transition-[width] duration-300"
+            style={{ width: `${percent ?? 0}%` }}
+            aria-hidden="true"
+          />
+        )}
+        <Loader2 className="relative h-4 w-4 animate-spin" aria-hidden="true" />
+        <span className="relative tabular-nums">{label}</span>
+      </button>
+    );
+  }
+
+  if (phase === 'idle' || phase === 'error') {
+    return (
+      <button type="button" onClick={onDownload} className={primaryClass}>
+        {phase === 'error' ? (
+          <RefreshCw className="h-4 w-4" aria-hidden="true" />
+        ) : (
+          <HardDriveDownload className="h-4 w-4" aria-hidden="true" />
+        )}
+        {phase === 'error' ? 'Try again' : 'Download model'}
+        {phase === 'idle' && <span className="font-normal text-white/60">{CHOTU_MODEL.sizeLabel}</span>}
+      </button>
+    );
+  }
+
+  return (
+    <button type="button" onClick={onGenerate} disabled={!canGenerate} className={`${primaryClass} disabled:opacity-40`}>
+      {isGenerating ? (
+        <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+      ) : (
+        <Sparkles className="h-4 w-4" aria-hidden="true" />
+      )}
+      {isGenerating ? 'Generating…' : 'Generate'}
+    </button>
+  );
+}
+
 function TextToSpeechTool() {
   const [text, setText] = useState(SAMPLE_TEXT);
   const [voice, setVoice] = useState(DEFAULT_VOICE_ID);
   const [speed, setSpeed] = useState(1);
-  const [modelState, setModelState] = useState({ phase: 'idle', progress: 0, text: '' });
   const [isGenerating, setIsGenerating] = useState(false);
   const [clips, setClips] = useState([]);
   const [summary, setSummary] = useState(null);
@@ -232,6 +296,8 @@ function TextToSpeechTool() {
   const [pauseSeconds, setPauseSeconds] = useState(0.5);
   const [players, setPlayers] = useState({});
   const [workerSupported] = useState(() => typeof Worker !== 'undefined');
+  // checking → idle (not downloaded yet) → loading → ready, or error
+  const [modelState, setModelState] = useState({ phase: 'checking', progress: 0, text: '' });
 
   const workerRef = useRef(null);
   const audiosRef = useRef(new Map());
@@ -244,7 +310,8 @@ function TextToSpeechTool() {
   const wordCount = useMemo(() => countWords(text), [text]);
   const readyClips = clips.filter((clip) => clip.status === 'ready');
   const textTooLong = text.length > MAX_TEXT_LENGTH;
-  const canGenerate = workerSupported && segments.length > 0 && !textTooLong && !isGenerating;
+  const modelReady = modelState.phase === 'ready';
+  const canGenerate = modelReady && segments.length > 0 && !textTooLong && !isGenerating;
 
   const updatePlayer = useCallback((clipId, patch) => {
     setPlayers((previous) => ({ ...previous, [clipId]: { ...previous[clipId], ...patch } }));
@@ -322,14 +389,8 @@ function TextToSpeechTool() {
     [disposeAudio]
   );
 
-  // Worker lifecycle
-  useEffect(() => {
-    if (!workerSupported) return undefined;
-
-    const worker = new Worker(new URL('../workers/chotuTts.worker.js', import.meta.url), { type: 'module' });
-    workerRef.current = worker;
-
-    worker.onmessage = (event) => {
+  // The worker (and with it ~1.4 MB of engine code) is only created once the model is needed.
+  const handleWorkerMessage = useCallback((event) => {
       const message = event.data;
       switch (message.status) {
         case 'loading':
@@ -337,6 +398,12 @@ function TextToSpeechTool() {
           break;
         case 'ready':
           setModelState({ phase: 'ready', progress: 100, text: '' });
+          break;
+        case 'load-error':
+          // Start over with a fresh worker on retry; a half-started engine cannot recover.
+          workerRef.current?.terminate();
+          workerRef.current = null;
+          setModelState({ phase: 'error', progress: 0, text: message.error || 'The voice model could not be loaded.' });
           break;
         case 'clip-start':
           setClips((previous) =>
@@ -382,18 +449,58 @@ function TextToSpeechTool() {
         default:
           break;
       }
-    };
+    }, []);
 
-    worker.onerror = (event) => {
-      setError(event.message || 'The speech engine could not start in this browser.');
-      setIsGenerating(false);
-    };
-
+  const startModel = useCallback(() => {
+    if (!workerSupported) return;
+    let worker = workerRef.current;
+    if (!worker) {
+      worker = new Worker(new URL('../workers/chotuTts.worker.js', import.meta.url), { type: 'module' });
+      worker.onmessage = handleWorkerMessage;
+      worker.onerror = (event) => {
+        worker.terminate();
+        if (workerRef.current === worker) workerRef.current = null;
+        setIsGenerating(false);
+        setModelState({
+          phase: 'error',
+          progress: 0,
+          text: event.message || 'The speech engine could not start in this browser.',
+        });
+      };
+      workerRef.current = worker;
+    }
+    setError('');
+    setModelState({ phase: 'loading', progress: 0, text: 'Preparing the download…' });
     worker.postMessage({ type: 'load' });
+  }, [handleWorkerMessage, workerSupported]);
 
+  // Already downloaded on an earlier visit? Then load it straight from the cache.
+  useEffect(() => {
+    if (!workerSupported) return undefined;
+    let cancelled = false;
+    (async () => {
+      let cached = false;
+      try {
+        if (typeof caches !== 'undefined') {
+          const cache = await caches.open(CHOTU_MODEL.cacheName);
+          cached = Boolean(await cache.match(CHOTU_MODEL.modelUrl));
+        }
+      } catch {
+        cached = false;
+      }
+      if (cancelled) return;
+      if (cached) startModel();
+      else setModelState({ phase: 'idle', progress: 0, text: '' });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [startModel, workerSupported]);
+
+  useEffect(() => {
     const audios = audiosRef.current;
     return () => {
-      worker.terminate();
+      workerRef.current?.terminate();
       workerRef.current = null;
       for (const audio of audios.values()) audio.pause();
       audios.clear();
@@ -401,7 +508,7 @@ function TextToSpeechTool() {
         if (clip.url) URL.revokeObjectURL(clip.url);
       }
     };
-  }, [workerSupported]);
+  }, []);
 
   const startRun = useCallback(
     (items) => {
@@ -593,40 +700,25 @@ function TextToSpeechTool() {
           />
         </div>
 
-        <button
-          type="button"
-          onClick={generate}
-          disabled={!canGenerate}
-          className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-gray-900 px-6 text-sm font-medium text-white shadow-sm hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-40"
-        >
-          {isGenerating ? (
-            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-          ) : (
-            <Sparkles className="h-4 w-4" aria-hidden="true" />
-          )}
-          {isGenerating ? 'Generating…' : 'Generate'}
-        </button>
+        <PrimaryButton
+          modelState={modelState}
+          workerSupported={workerSupported}
+          isGenerating={isGenerating}
+          canGenerate={canGenerate}
+          onDownload={startModel}
+          onGenerate={generate}
+        />
       </div>
 
       <div role="status" aria-live="polite" className="min-h-[1.25rem] text-sm text-gray-600">
         {!workerSupported && 'This browser does not support Web Workers, which the speech engine needs.'}
-        {workerSupported && modelState.phase === 'loading' && (
-          <div className="space-y-2">
-            <div className="flex items-center gap-2">
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              <span>{modelState.text || 'Loading the voice model…'}</span>
-            </div>
-            {typeof modelState.progress === 'number' && (
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-gray-200">
-                <div
-                  className="h-full rounded-full bg-gray-900 transition-all"
-                  style={{ width: `${Math.max(4, modelState.progress)}%` }}
-                />
-              </div>
-            )}
-          </div>
+        {workerSupported && modelState.phase === 'idle' &&
+          `Download the voice model first (${CHOTU_MODEL.sizeLabel}). It stays in your browser, so this happens only once.`}
+        {workerSupported && modelState.phase === 'loading' && (modelState.text || 'Loading the voice model…')}
+        {modelState.phase === 'error' && (
+          <span className="text-red-700">{modelState.text} Press Try again, or reload the page.</span>
         )}
-        {modelState.phase !== 'loading' && isGenerating && (
+        {modelReady && isGenerating && (
           <span className="flex items-center gap-3">
             <span>
               Generating clip {Math.max(1, generatingIndex + 1)} of {clips.length}…
@@ -636,13 +728,13 @@ function TextToSpeechTool() {
             </button>
           </span>
         )}
-        {modelState.phase === 'ready' && !isGenerating && summary && (
+        {modelReady && !isGenerating && summary && (
           <span>
             {summary.durationSec.toFixed(1)} s of audio in {(summary.elapsedMs / 1000).toFixed(1)} s ·{' '}
             {Math.round(summary.durationSec / Math.max(summary.elapsedMs / 1000, 0.001))}× faster than real time
           </span>
         )}
-        {modelState.phase === 'ready' && !isGenerating && !summary && clips.length === 0 && 'Model ready.'}
+        {modelReady && !isGenerating && !summary && clips.length === 0 && 'Model ready. Press Generate to create your clips.'}
       </div>
 
       {error && <p className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</p>}

@@ -1,6 +1,8 @@
 // Runs Chotu TTS v0.3 entirely in this browser tab: eSpeak NG (WASM) for phonemes,
 // ONNX Runtime Web (WASM SIMD) for the ~1 MB neural model. Text never leaves the device;
 // only the model, its vocabulary and the voice files are downloaded once and then cached.
+// Must come before 'phonemizer': fixes a silent hang in Safari before 26 (iOS 18).
+import './streamAsyncIterator';
 import * as ort from 'onnxruntime-web-chotu/wasm';
 import { phonemize } from 'phonemizer';
 import {
@@ -15,6 +17,17 @@ import {
 
 const ORT_VERSION = '1.30.0';
 const SENTENCE_GAP_SECONDS = 0.12;
+const ENGINE_TIMEOUT_MS = 30000;
+
+function withTimeout(promise, ms, message) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
 
 ort.env.wasm.wasmPaths = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`;
 ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
@@ -152,15 +165,24 @@ async function ensureSession() {
   sessionPromise = (async () => {
     post({ status: 'loading', progress: 0, text: 'Preparing the model…' });
 
+    // eSpeak NG starts in parallel with the download; it needs no network.
+    const engineReady = withTimeout(
+      phonemize('hi', 'en-us'),
+      ENGINE_TIMEOUT_MS,
+      'The speech engine (eSpeak NG) did not start in this browser.'
+    );
+    engineReady.catch(() => {});
+
     const [modelBuffer] = await Promise.all([
       fetchWithCache(CHOTU_MODEL.modelUrl, {
         label: `${CHOTU_MODEL.name} (${CHOTU_MODEL.sizeLabel})`,
         onProgress: (progress, text) => post({ status: 'loading', progress, text }),
       }),
       loadVocab(),
-      // Warm up eSpeak NG while the model downloads.
-      phonemize('hi', 'en-us').catch(() => []),
     ]);
+
+    post({ status: 'loading', progress: 92, text: 'Starting the speech engine…' });
+    await engineReady;
 
     post({ status: 'loading', progress: 95, text: 'Compiling the model for WebAssembly…' });
     session = await ort.InferenceSession.create(new Uint8Array(modelBuffer), {
@@ -343,7 +365,7 @@ self.addEventListener('message', (event) => {
   const message = event.data || {};
 
   if (message.type === 'load') {
-    ensureSession().catch((error) => post({ status: 'error', error: error?.message || String(error) }));
+    ensureSession().catch((error) => post({ status: 'load-error', error: error?.message || String(error) }));
   } else if (message.type === 'generate') {
     generate(message);
   } else if (message.type === 'stop') {
