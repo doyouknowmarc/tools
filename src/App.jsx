@@ -1,12 +1,25 @@
-import React, { Suspense, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
 import clsx from 'clsx';
 import { Menu } from 'lucide-react';
 import Sidebar from './components/Sidebar';
-import { defaultToolId, getToolConfig } from './toolRegistry';
+import { defaultToolId, getToolConfig, getToolIdFromUrl } from './toolRegistry';
 
 function App() {
-  const [activeTool, setActiveTool] = useState(defaultToolId);
+  const [activeTool, setActiveTool] = useState(() => getToolIdFromUrl());
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+
+  // Keep ?tool= in the address bar in step with the open tool, so a tool can be linked and shared.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (activeTool === defaultToolId) {
+      url.searchParams.delete('tool');
+    } else {
+      url.searchParams.set('tool', activeTool);
+    }
+    if (url.href !== window.location.href) {
+      window.history.replaceState(null, '', url);
+    }
+  }, [activeTool]);
 
   const activeToolConfig = getToolConfig(activeTool);
   const ActiveToolComponent = activeToolConfig.Component;

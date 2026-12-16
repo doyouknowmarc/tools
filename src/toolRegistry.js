@@ -26,6 +26,7 @@ import {
   ThumbsUp,
   Timer,
   Users,
+  Volume2,
   Wand2,
 } from 'lucide-react';
 
@@ -93,6 +94,13 @@ export const toolRegistry = [
     sidebarLabel: 'Converter',
     icon: RefreshCw,
     loader: () => import('./components/TextConverter'),
+  }),
+  createTool({
+    id: 'tts',
+    title: 'Text to Speech',
+    sidebarLabel: 'Text to Speech',
+    icon: Volume2,
+    loader: () => import('./components/TextToSpeechTool'),
   }),
   createTool({
     id: 'base64',
@@ -247,6 +255,16 @@ export const toolRegistry = [
 export const sidebarTools = toolRegistry.filter((tool) => tool.showInSidebar);
 
 const toolLookup = Object.fromEntries(toolRegistry.map((tool) => [tool.id, tool]));
+
+export function isKnownTool(toolId) {
+  return Boolean(toolId && toolLookup[toolId]);
+}
+
+/** Reads a deep link such as ?tool=tts so posts can link straight to one tool. */
+export function getToolIdFromUrl(search = typeof window !== 'undefined' ? window.location.search : '') {
+  const toolId = new URLSearchParams(search).get('tool');
+  return isKnownTool(toolId) ? toolId : defaultToolId;
+}
 
 export function getToolConfig(toolId) {
   return toolLookup[toolId] || toolLookup[defaultToolId];

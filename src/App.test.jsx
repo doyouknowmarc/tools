@@ -2,7 +2,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import App from './App';
-import { sidebarTools } from './toolRegistry';
+import { getToolIdFromUrl, sidebarTools } from './toolRegistry';
 
 function getSidebarButton(label) {
   return screen.getAllByRole('button', { name: label })[0];
@@ -73,5 +73,25 @@ describe('App', () => {
         await screen.findByRole('heading', { level: 1, name: tool.title })
       ).toBeInTheDocument();
     }
+  });
+
+  it('opens the tool named in ?tool= and keeps the address bar in sync', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/?tool=tts');
+
+    render(<App />);
+
+    expect(screen.getByRole('heading', { level: 1, name: 'Text to Speech' })).toBeInTheDocument();
+
+    await user.click(getSidebarButton('Base64 Tool'));
+    expect(window.location.search).toBe('?tool=base64');
+
+    await user.click(getSidebarButton('Simple Counter'));
+    expect(window.location.search).toBe('');
+  });
+
+  it('falls back to the default tool for unknown deep links', () => {
+    expect(getToolIdFromUrl('?tool=nope')).toBe('counter');
+    expect(getToolIdFromUrl('?tool=tts')).toBe('tts');
   });
 });
